@@ -147,3 +147,47 @@ test("ntfy: no URL, no pushes", async () => {
   for (let m = 0; m <= 5; m++) await runProbe({ DB, MONITOR_TOKEN: "sub_test" } as any, (29200000 + m) * 60000);
   expect(pushes.length).toBe(0);
 });
+
+test("ntfy: failed auth alert is retried; auth inside an alerted outage doesn't re-alert it", async () => {
+  const DB = d1();
+  const env = { DB, MONITOR_TOKEN: "sub_test", NTFY_URL: "https://ntfy.test/topic" } as any;
+  const at = (m: number) => (29300000 + m) * 60000;
+  pushes = []; pushDown = false;
+  world = { rpc: 200, height: 700, healthz: 200, seenAuth: "", calls: 0 };
+  await runProbe(env, at(0));
+  world.rpc = 401;
+  await runProbe(env, at(1)); await runProbe(env, at(2));
+  pushDown = true; await runProbe(env, at(3)); // third auth minute, send fails
+  pushDown = false; await runProbe(env, at(4)); // retried
+  await runProbe(env, at(5));
+  expect(pushes.map((p) => p.title)).toEqual(["mnr monitor blind"]);
+  world.rpc = 200; world.height = 701; await runProbe(env, at(6));
+  expect(pushes.map((p) => p.title)).toEqual(["mnr monitor blind", "mnr relay recovered"]);
+
+  // down 3 min (alerted), auth 3 min (alerted), down again: same incident, no second down alert
+  pushes = [];
+  world.rpc = 502; for (let m = 7; m <= 9; m++) await runProbe(env, at(m));
+  world.rpc = 401; for (let m = 10; m <= 12; m++) await runProbe(env, at(m));
+  world.rpc = 502; for (let m = 13; m <= 15; m++) await runProbe(env, at(m));
+  expect(pushes.map((p) => p.title)).toEqual(["mnr relay down", "mnr monitor blind"]);
+  // recovery send fails, then succeeds once, spanning the whole outage
+  world.rpc = 200; world.height = 702; pushDown = true; await runProbe(env, at(16));
+  pushDown = false; await runProbe(env, at(17)); await runProbe(env, at(18));
+  expect(pushes.map((p) => p.title)).toEqual(["mnr relay down", "mnr monitor blind", "mnr relay recovered"]);
+  expect(pushes[2].body).toContain("after 10 min");
+});
+
+test("ntfy: stale alerts on its first minute (60 min without a block)", async () => {
+  const DB = d1();
+  const env = { DB, MONITOR_TOKEN: "sub_test", NTFY_URL: "https://ntfy.test/topic" } as any;
+  const at = (m: number) => (29400000 + m) * 60000;
+  pushes = []; pushDown = false;
+  world = { rpc: 200, height: 900, healthz: 200, seenAuth: "", calls: 0 };
+  for (let m = 0; m <= 59; m++) await runProbe(env, at(m));
+  expect(pushes.length).toBe(0);
+  await runProbe(env, at(60));
+  expect(pushes.map((p) => [p.title, p.priority])).toEqual([["mnr relay stale", "high"]]);
+  await runProbe(env, at(61));
+  world.height = 901; await runProbe(env, at(62));
+  expect(pushes.map((p) => p.title)).toEqual(["mnr relay stale", "mnr relay recovered"]);
+});

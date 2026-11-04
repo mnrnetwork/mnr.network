@@ -234,10 +234,11 @@ async function notify(url: string, title: string, body: string, priority: string
 
 export async function alert(env: StatusEnv, ts: number, state: State): Promise<void> {
   const db = env.DB;
-  // since: start of the first alerted incident of this outage (for the recovery
-  // message); last: start of the incident most recently alerted.
+  // since: start of the first alert of this outage (for the recovery message);
+  // last: start of the incident most recently alerted; authLast: start of the
+  // monitor-token-refused run most recently alerted.
   const raw = await meta(db, "alerted");
-  const a = raw ? (JSON.parse(raw) as { since: number; last: number }) : null;
+  const a = raw ? (JSON.parse(raw) as { since: number; last: number | null; authLast?: number }) : null;
   if (state === "up") {
     if (!a) return;
     const ok = await notify(
@@ -252,26 +253,25 @@ export async function alert(env: StatusEnv, ts: number, state: State): Promise<v
   }
   if (state === "auth") {
     // Refusals open no incident (they are not the relay's downtime), so the run
-    // is read from the probes: alert on its third consecutive minute, once.
-    const n = ALERT_AFTER_MIN.auth;
+    // is read from the probes: every measured minute since the last non-auth
+    // one. Tracked in its own field (authLast), so an auth run inside an
+    // alerted incident never makes that incident look new when it resumes.
     const run = await db
-      .prepare("SELECT ts, state FROM probes WHERE ts > ? AND ts <= ? ORDER BY ts")
-      .bind(ts - n - 1, ts)
-      .all<{ ts: number; state: string }>();
-    const tail = run.results.slice(-n);
-    const starts = ts - n + 1;
-    const fresh =
-      tail.length === n && tail.every((r, i) => r.state === "auth" && r.ts === starts + i) &&
-      !run.results.some((r) => r.ts === starts - 1 && r.state === "auth");
-    if (!fresh || a?.last === starts) return;
+      .prepare(
+        `SELECT MIN(ts) AS start, COUNT(*) AS n FROM probes
+         WHERE ts <= ? AND ts > COALESCE((SELECT MAX(ts) FROM probes WHERE ts <= ? AND state != 'auth'), -1)`,
+      )
+      .bind(ts, ts)
+      .first<{ start: number; n: number }>();
+    if (!run || run.n < ALERT_AFTER_MIN.auth || a?.authLast === run.start) return;
     const ok = await notify(
       env.NTFY_URL!,
       "mnr monitor blind",
-      `rpc.mnr.network ${ALERT_TEXT.auth} since ${hhmm(starts)}. Check MONITOR_TOKEN.\nhttps://mnr.network/status/`,
+      `rpc.mnr.network ${ALERT_TEXT.auth} since ${hhmm(run.start)}. Check MONITOR_TOKEN.\nhttps://mnr.network/status/`,
       "high",
       "warning",
     );
-    if (ok) await setMeta(db, "alerted", JSON.stringify({ since: a?.since ?? starts, last: starts })).run();
+    if (ok) await setMeta(db, "alerted", JSON.stringify({ since: a?.since ?? run.start, last: a?.last ?? null, authLast: run.start })).run();
     return;
   }
   const open = await db
@@ -285,7 +285,7 @@ export async function alert(env: StatusEnv, ts: number, state: State): Promise<v
     open.state === "down" ? "urgent" : "high",
     "rotating_light",
   );
-  if (ok) await setMeta(db, "alerted", JSON.stringify({ since: a?.since ?? open.start, last: open.start })).run();
+  if (ok) await setMeta(db, "alerted", JSON.stringify({ since: a?.since ?? open.start, last: open.start, authLast: a?.authLast })).run();
 }
 
 interface Counts {
