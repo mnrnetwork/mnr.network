@@ -28,6 +28,8 @@ export interface D1 {
 export interface StatusEnv {
   DB: D1;
   MONITOR_TOKEN: string;
+  // Full ntfy topic URL (secret: whoever knows the topic can read it). Unset: no alerts.
+  NTFY_URL?: string;
 }
 
 type State = "up" | "degraded" | "stale" | "down" | "auth";
@@ -192,11 +194,98 @@ export async function runProbe(env: StatusEnv, scheduledTime: number): Promise<v
     writes.push(db.prepare("DELETE FROM probes WHERE ts < ?").bind(ts - RETAIN_DAYS * 1440));
   }
   await db.batch(writes);
+  if (env.NTFY_URL) await alert(env, ts, state);
 
   const lastSummary = Number((await meta(db, "summary_ts")) ?? -Infinity);
   if (ts - lastSummary >= 10 || (prev !== state && ts - lastSummary >= SUMMARY_FLOOR_MIN)) {
     await writeSummary(db, ts);
   }
+}
+
+// Push alerts (ntfy) on incidents long enough to be real: one message when an
+// incident reaches its threshold, one when the relay is up again. meta
+// `alerted` holds the start minute of the incident last alerted, so each is
+// sent once; a failed send is retried the next minute. A state change inside
+// an outage (down -> degraded) is a new incident, alerted only if it in turn
+// reaches its own threshold; recovery waits for an up minute.
+const ALERT_AFTER_MIN: Record<string, number> = { down: 3, auth: 3, stale: 1, degraded: 15 };
+const ALERT_TEXT: Record<string, string> = {
+  down: "is DOWN",
+  auth: "refuses the monitor token (the monitor is blind)",
+  stale: "is stale: no new block for 60 min",
+  degraded: "is degraded (healthz not 200)",
+};
+const hhmm = (m: number) => new Date(m * 60000).toISOString().slice(11, 16) + " UTC";
+
+async function notify(url: string, title: string, body: string, priority: string, tags: string): Promise<boolean> {
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { title, priority, tags },
+      body,
+      signal: AbortSignal.timeout(5000),
+    } as RequestInit);
+    await r.body?.cancel();
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function alert(env: StatusEnv, ts: number, state: State): Promise<void> {
+  const db = env.DB;
+  // since: start of the first alerted incident of this outage (for the recovery
+  // message); last: start of the incident most recently alerted.
+  const raw = await meta(db, "alerted");
+  const a = raw ? (JSON.parse(raw) as { since: number; last: number }) : null;
+  if (state === "up") {
+    if (!a) return;
+    const ok = await notify(
+      env.NTFY_URL!,
+      "mnr relay recovered",
+      `rpc.mnr.network is up again after ${ts - a.since} min (since ${hhmm(a.since)}).\nhttps://mnr.network/status/`,
+      "default",
+      "white_check_mark",
+    );
+    if (ok) await db.prepare("DELETE FROM meta WHERE k = 'alerted'").run();
+    return;
+  }
+  if (state === "auth") {
+    // Refusals open no incident (they are not the relay's downtime), so the run
+    // is read from the probes: alert on its third consecutive minute, once.
+    const n = ALERT_AFTER_MIN.auth;
+    const run = await db
+      .prepare("SELECT ts, state FROM probes WHERE ts > ? AND ts <= ? ORDER BY ts")
+      .bind(ts - n - 1, ts)
+      .all<{ ts: number; state: string }>();
+    const tail = run.results.slice(-n);
+    const starts = ts - n + 1;
+    const fresh =
+      tail.length === n && tail.every((r, i) => r.state === "auth" && r.ts === starts + i) &&
+      !run.results.some((r) => r.ts === starts - 1 && r.state === "auth");
+    if (!fresh || a?.last === starts) return;
+    const ok = await notify(
+      env.NTFY_URL!,
+      "mnr monitor blind",
+      `rpc.mnr.network ${ALERT_TEXT.auth} since ${hhmm(starts)}. Check MONITOR_TOKEN.\nhttps://mnr.network/status/`,
+      "high",
+      "warning",
+    );
+    if (ok) await setMeta(db, "alerted", JSON.stringify({ since: a?.since ?? starts, last: starts })).run();
+    return;
+  }
+  const open = await db
+    .prepare("SELECT start, state, reason, minutes FROM incidents WHERE open = 1")
+    .first<{ start: number; state: string; reason: string | null; minutes: number }>();
+  if (!open || open.start === a?.last || open.minutes < (ALERT_AFTER_MIN[open.state] ?? Infinity)) return;
+  const ok = await notify(
+    env.NTFY_URL!,
+    `mnr relay ${open.state}`,
+    `rpc.mnr.network ${ALERT_TEXT[open.state] ?? open.state} since ${hhmm(open.start)} (${open.reason ?? "no reason"}).\nhttps://mnr.network/status/`,
+    open.state === "down" ? "urgent" : "high",
+    "rotating_light",
+  );
+  if (ok) await setMeta(db, "alerted", JSON.stringify({ since: a?.since ?? open.start, last: open.start })).run();
 }
 
 interface Counts {

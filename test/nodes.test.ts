@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { NODES, RELAY, runNodeRound } from "../src/nodes.ts";
+import { CONTROL_URL, NODES, RELAY, runNodeRound } from "../src/nodes.ts";
 import { statusJson } from "../src/status.ts";
 import { d1 } from "./d1.ts";
 
@@ -8,13 +8,18 @@ globalThis.setTimeout = ((f: () => void) => { f(); return 0; }) as any;
 type Reply = number | "timeout" | { height: number; synchronized?: boolean } | ((n: number) => Reply);
 const NAMES = Object.keys(NODES);
 
-function world(opts: { feed?: "down" | any[]; replies?: Record<string, Reply> } = {}) {
+function world(opts: { feed?: "down" | any[]; replies?: Record<string, Reply>; control?: "down" } = {}) {
   const calls: Record<string, number> = {};
   let subrequests = 0;
   const host = (url: string) =>
     url.startsWith("https://rpc.mnr.network") ? RELAY : NAMES.find((n) => url.startsWith(NODES[n]))!;
   const f = (async (url: string, init: any) => {
     subrequests++;
+    if (url === CONTROL_URL) {
+      calls.control = (calls.control ?? 0) + 1;
+      if (opts.control === "down") throw new Error("down");
+      return new Response(null, { status: 204 });
+    }
     if (url.endsWith("/upstreams.json")) {
       if (opts.feed === "down") throw new Error("down");
       const ups = opts.feed ?? NAMES.map((name) => ({ name, kind: "public", transport: "http", opted_out: false }));
@@ -88,12 +93,12 @@ test("opt-out fails closed, feed filter, coverage and summary", async () => {
   expect(r0["brand-new"]).toBeUndefined(); // no URL known
   expect(Object.keys(r0).length).toBe(13);
 
-  // feed down: the stored set is used for up to an hour, then rounds are skipped
+  // feed down: the stored set is used for up to an hour, then only the relay
   const down = world({ feed: "down" });
   await runNodeRound(env, at(5), down.f);
   expect(Object.keys(rows(DB, 5)).length).toBe(13);
   await runNodeRound(env, at(65), down.f);
-  expect(Object.keys(rows(DB, 65)).length).toBe(0);
+  expect(rows(DB, 65)).toEqual({ [RELAY]: ["up", null] });
   expect(down.calls.hashvault).toBeUndefined();
 
   // a node blocked half the time: availability on answers, coverage shows the gap
@@ -110,7 +115,7 @@ test("opt-out fails closed, feed filter, coverage and summary", async () => {
   expect(c.nodes[0].name).toBe(RELAY);
   expect(c.nodes.slice(1).map((x: any) => x.name)).toEqual([...c.nodes.slice(1).map((x: any) => x.name)].sort());
   const p = c.nodes.find((x: any) => x.name === "privacyx").windows["24h"];
-  // summary written at minute 60 (multiple of 15): rounds 0..60 except 65 = 13 rounds
+  // summary written at minute 60 (multiple of 15): rounds 0..60 = 13 rounds
   expect(p.expected_rounds).toBe(13);
   expect(p.blocked).toBe(5);
   expect(p.availability).toBe(1);
@@ -160,6 +165,34 @@ test("dropped round still stores a fresh eligible set; relay-only rounds are nev
 
   await runNodeRound(env, at(5), world({ feed: [], replies: { [RELAY]: "timeout" } }).f);
   expect(rows(DB, 5)[RELAY]).toEqual(["down", "timeout"]);
+});
+
+test("feed and relay both down: the relay is still recorded, unless the control fails too", async () => {
+  const DB = d1();
+  const env = { DB, MONITOR_TOKEN: "sub_t" } as any;
+  await runNodeRound(env, at(0), world().f);
+  DB.raw.exec(`INSERT INTO meta (k, v) VALUES ('summary', '{"windows":{}}')`);
+  // the relay is down, so is its feed; past the grace hour
+  const out = world({ feed: "down", replies: { [RELAY]: 521 } });
+  await runNodeRound(env, at(90), out.f);
+  expect(rows(DB, 90)).toEqual({ [RELAY]: ["down", "http_521"] });
+  expect(out.calls.control).toBe(1);
+  expect(out.calls.cakewallet).toBeUndefined(); // no public node probed without a fresh pool
+  // the table keeps every node listed, and the relay's outage counts
+  const c = ((await (await statusJson(env)).json()) as any).comparison;
+  expect(c.nodes.length).toBe(NAMES.length + 1);
+  const relay = c.nodes.find((x: any) => x.name === RELAY).windows["24h"];
+  expect([relay.up, relay.down, relay.availability]).toEqual([1, 1, 0.5]);
+
+  // worker network down: relay timeout and control failing => nothing recorded
+  const net = world({ feed: "down", control: "down", replies: { [RELAY]: "timeout" } });
+  await runNodeRound(env, at(95), net.f);
+  expect(Object.keys(rows(DB, 95)).length).toBe(0);
+  // relay up while the feed alone is down: recorded, no control needed
+  const feedOnly = world({ feed: "down" });
+  await runNodeRound(env, at(100), feedOnly.f);
+  expect(rows(DB, 100)).toEqual({ [RELAY]: ["up", null] });
+  expect(feedOnly.calls.control).toBeUndefined();
 });
 
 test("onion and reserved names filtered; deadline cut records timeout without fetching", async () => {

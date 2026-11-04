@@ -9,7 +9,7 @@
 // Only nodes the relay's feed currently lists as eligible are probed: in the
 // pool, not opted out (the relay checks /.well-known/mnr-optout daily), not
 // ours, not onion. If the feed is unreachable, the last eligible set is used
-// for at most an hour; after that the round is skipped.
+// for at most an hour; after that only the relay is probed (see CONTROL_URL).
 
 import { RPC, day, setMeta, type D1, type D1Stmt, type StatusEnv } from "./status";
 
@@ -118,6 +118,25 @@ interface Feed {
   upstreams?: { name?: string; kind?: string; transport?: string; opted_out?: boolean }[];
 }
 
+// The feed is served by the relay, so a relay outage takes it down too. Rounds
+// without a usable eligible set therefore still probe the relay, alone, with
+// this independent URL as the control: if it fails as well, the worker's own
+// network is the likelier cause and the round is dropped (as when every public
+// node fails). Not a Monero node: probing it needs nobody's consent.
+export const CONTROL_URL = "https://www.gstatic.com/generate_204";
+
+async function controlOk(f: Fetch, budgetMs: number): Promise<boolean> {
+  const ms = Math.min(TIMEOUT_MS, budgetMs);
+  if (ms <= 0) return false;
+  try {
+    const r = await f(CONTROL_URL, { signal: AbortSignal.timeout(ms), cache: "no-store" } as RequestInit);
+    await r.body?.cancel();
+    return r.status === 204 || r.status === 200;
+  } catch {
+    return false;
+  }
+}
+
 async function eligibleNodes(f: Fetch, ts: number, stored: string | null): Promise<{ names: string[]; fresh: boolean } | null> {
   try {
     const r = await f(`${RPC}/upstreams.json`, { signal: AbortSignal.timeout(TIMEOUT_MS), cache: "no-store" } as RequestInit);
@@ -151,8 +170,13 @@ export async function runNodeRound(env: StatusEnv, scheduledTime: number, f: Fet
   if (done.results.length) return;
   const storedV = (stored.results[0] as { v?: string } | undefined)?.v ?? null;
 
-  const eligible = await eligibleNodes(f, ts, storedV);
-  if (!eligible) return; // stale or unknown pool: don't probe
+  // No usable pool (feed down past the grace hour, or never seen): probe no
+  // public node, since one may have opted out meanwhile, but still the relay.
+  // The summary keeps listing the last known set so the table doesn't shrink.
+  const found = await eligibleNodes(f, ts, storedV);
+  const relayOnly = !found;
+  const eligible = found ?? { names: [], fresh: false };
+  const listed = relayOnly && storedV ? (JSON.parse(storedV) as { names: string[] }).names.filter((n) => n in NODES) : eligible.names;
 
   const auth = "Basic " + btoa(`${env.MONITOR_TOKEN}:x`);
   const targets = [
@@ -179,6 +203,10 @@ export async function runNodeRound(env: StatusEnv, scheduledTime: number, f: Fet
   if (pub.length >= 2 && pub.every((a) => a.kind === "fail")) {
     console.log(`nodes: round ${ts} dropped, all ${pub.length} public nodes failed (${pub[0].reason}), relay ${answers[0].kind}`);
     if (eligible.fresh) await setMeta(db, "node_eligible", JSON.stringify({ ts, names: eligible.names })).run();
+    return;
+  }
+  if (relayOnly && answers[0].kind === "fail" && !(await controlOk(f, left()))) {
+    console.log(`nodes: round ${ts} dropped, feed and relay unreachable (${answers[0].reason}) and the control failed too`);
     return;
   }
 
@@ -214,7 +242,7 @@ export async function runNodeRound(env: StatusEnv, scheduledTime: number, f: Fet
   await db.batch(writes);
 
   if (ts % 15 === 0 || !hasSummary.results.length) {
-    await writeNodeSummary(db, ts, [RELAY, ...eligible.names]);
+    await writeNodeSummary(db, ts, [RELAY, ...listed]);
   }
 }
 
