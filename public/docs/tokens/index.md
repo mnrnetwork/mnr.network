@@ -21,6 +21,8 @@ Neither tier promises uptime. The promise is narrower and printed on every respo
 
 One click on the [token page](/get-token/). The token appears once; copy it into your wallet. Three per hour per client, so make one and keep it.
 
+The free allowance is per client, not per token: 500k WU in any rolling 30 days, counted across every Free token you have held in that window. Asking for another token replaces the one you have — the old one stops working — and you get a new one only while the window total is under the allowance. A wallet that loses its token can ask for a new one; if the allowance is spent, the answer is a 429 with `Retry-After` saying when it frees.
+
 ## Buying a Pro token
 
 On the [token page](/get-token/), choose how many months and you get an invoice: a Monero address that is yours alone for that invoice, an amount, and 24 hours to pay. The amount is $9 a month converted at the median of five public XMR/USD sources at that moment (the invoice names the rate and the sources), rounded up to the next 0.0001 XMR, and fixed for the 24 hours. Send the amount from any wallet. Your Pro token appears after one confirmation for a month, two under $30, five under $100 and ten above that, about two minutes for a $9 month; the relay keeps watching the payment until it is ten blocks deep and would pause the token if the payment left the chain before then, which in practice does not happen. Keep the invoice link until the token is in your wallet: the invoice id is the only way to see the token again.
