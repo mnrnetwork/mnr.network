@@ -489,7 +489,7 @@
 </blockquote>
 <hr>
 <h2 id="1-product-definition-one-paragraph-one-boundary">1. Product definition (one paragraph, one boundary)</h2>
-<p><strong>Monero RPC Gateway</strong> is a paid, authenticated HTTPS endpoint that speaks the <code>monerod</code> daemon JSON-RPC and binary (<code>.bin</code>) API. Behind it sit gateway-owned Monero nodes on separate providers; the edge validates height agreement across them, caches what is safe to cache, broadcasts transactions to all healthy nodes, and fails over automatically. Customers point a stock wallet, a swap backend, or an agent at one URL and stop running <code>monerod</code>.</p>
+<p><strong>Monero RPC Gateway</strong> is a paid, authenticated HTTPS endpoint that speaks the <code>monerod</code> daemon JSON-RPC and binary (<code>.bin</code>) API. Behind it sit gateway-owned Monero nodes on separate providers; the edge validates height agreement across them, caches what is safe to cache, broadcasts transactions to all healthy non-pruned nodes, and fails over automatically. Customers point a stock wallet, a swap backend, or an agent at one URL and stop running <code>monerod</code>.</p>
 <p><strong>Scope boundary (state it on the website and in the ToS):</strong></p>
 <ul>
 <li><strong>In scope:</strong> <code>monerod</code> daemon RPC (<code>/json_rpc</code>, legacy <code>/get_*</code> endpoints, <code>/get_blocks.bin</code>, <code>/send_raw_transaction</code>, <code>/get_transactions</code>, <code>/get_outs.bin</code>, etc.).</li>
@@ -621,7 +621,7 @@
 <td>Used in ring construction; correctness &gt; hit rate.</td>
 </tr>
 <tr>
-<td><code>get_info</code>, <code>get_height</code> (JSON-RPC and legacy), <code>get_last_block_header</code>, <code>get_fee_estimate</code>, <code>hard_fork_info</code>, <code>get_version</code></td>
+<td><code>get_info</code>, <code>get_height</code> (JSON-RPC and legacy), <code>get_block_count</code> (JSON-RPC <code>get_block_count</code> and legacy <code>getblockcount</code>), <code>get_last_block_header</code>, <code>get_fee_estimate</code>, <code>hard_fork_info</code>, <code>get_version</code></td>
 <td>SWR</td>
 <td><code>Cache-Control: max-age=1, stale-while-revalidate=5, stale-if-error=15</code> via <code>caches.default</code> + in-isolate single-flight (coalesce concurrent misses). Node-specific fields (<code>incoming_connections_count</code>, <code>outgoing_connections_count</code>, <code>white_peerlist_size</code>, <code>update_available</code>, <code>start_time</code>) are <strong>normalised</strong> (replaced by gateway-wide values or omitted) so responses are node-independent.</td>
 <td>Serve only from a node whose last probe height ≥ <code>quorum_tip − 1</code></td>
@@ -640,15 +640,15 @@
 <td><code>get_transaction_pool</code>, <code>get_transaction_pool_hashes(.bin)</code>, <code>get_transaction_pool_stats</code></td>
 <td>PASSTHROUGH</td>
 <td>None</td>
-<td>Single node; response is annotated `X-Gateway-Node: &lt;a</td>
-<td>b</td>
-<td>c&gt;`</td>
+<td>Single node; response is annotated <code>Mnr-Upstream: &lt;id&gt;</code></td>
+<td>3 s</td>
+<td>Mempool is per-node by nature.</td>
 </tr>
 <tr>
-<td><code>/send_raw_transaction</code>, <code>send_raw_transaction</code>, <code>relay_tx</code></td>
+<td><code>/send_raw_transaction</code>, <code>send_raw_transaction</code></td>
 <td>BROADCAST</td>
 <td>None</td>
-<td>Fan out to <strong>all</strong> healthy nodes in parallel. Return success if ≥1 node returns <code>status: OK</code>; body includes <code>X-Gateway-Relayed: k/n</code>. If all reject, return the first node&#39;s error verbatim.</td>
+<td>Fan out to all healthy <strong>non-pruned</strong> nodes in parallel (broadcast ranks with <code>allowPruned=false</code>, <code>broadcast.ts:59</code>, so the pruned node never receives a broadcast). Return success if ≥1 node returns <code>status: OK</code>; response includes <code>Mnr-Relayed: k/n</code>. If all reject, return the first node&#39;s error verbatim.</td>
 <td>5 s each, overall 6 s</td>
 <td><code>do_not_relay</code> honoured. Retries: none (tx is idempotent on-chain; client may resubmit).</td>
 </tr>
@@ -669,12 +669,12 @@
 <td>Restricted-safe; used by wallets during sync.</td>
 </tr>
 <tr>
-<td><code>get_alt_blocks_hashes</code>, <code>get_bans</code>, <code>set_bans</code>, <code>flush_txpool</code>, <code>set_log_*</code>, <code>start_mining</code>, <code>stop_mining</code>, <code>mining_status</code>, <code>sync_info</code>, <code>get_peer_list</code>, <code>get_connections</code>, <code>update</code>, <code>pop_blocks</code>, <code>prune_blockchain</code></td>
+<td><code>get_alt_blocks_hashes</code>, <code>get_bans</code>, <code>set_bans</code>, <code>flush_txpool</code>, <code>relay_tx</code>, <code>set_log_*</code>, <code>start_mining</code>, <code>stop_mining</code>, <code>mining_status</code>, <code>sync_info</code>, <code>get_peer_list</code>, <code>get_connections</code>, <code>update</code>, <code>pop_blocks</code>, <code>prune_blockchain</code></td>
 <td>ADMIN / DENY</td>
 <td>—</td>
 <td>—</td>
 <td>—</td>
-<td>Denied (403 / <code>-32601</code>). Nodes also run <code>--restricted-rpc</code>, so this is defence in depth.</td>
+<td>Denied (403 / <code>-32601</code>). Nodes also run <code>--restricted-rpc</code>, so this is defence in depth. <code>relay_tx</code> is restricted-gated on monerod itself (<code>MAP_JON_RPC_WE_IF relay_tx !m_restricted</code>).</td>
 </tr>
 <tr>
 <td>Any unknown method</td>
@@ -685,6 +685,7 @@
 <td>Allow-list only.</td>
 </tr>
 </tbody></table></div>
+<p><strong>Note on <code>relay_tx</code>:</strong> it is DENY, not BROADCAST. <code>src/methods.ts</code> registers <code>deny(&#39;relay_tx&#39;)</code>, the published method policy table lists it as restricted-gated, and monerod&#39;s own registry gates it with <code>!m_restricted</code> — all three agree. Broadcast is available via <code>/send_raw_transaction</code> (and its JSON-RPC spelling). The earlier draft of this row listed <code>relay_tx</code> under BROADCAST; that entry is withdrawn.</p>
 <p><strong>Quorum tip</strong> = the highest height reported by a majority (≥2 of 3) of nodes whose <code>top_block_hash</code> agrees at that height, as computed by the prober (§3.5). If no majority exists, the gateway enters <strong>degraded</strong> mode: SWR/IMMUTABLE classes are served from the node with the highest height, cache writes for IMMUTABLE are suspended, and an incident is opened (Ops doc §7).</p>
 <h3 id="34-dispatch-and-failover">3.4 Dispatch and failover</h3>
 <ul>
@@ -708,9 +709,9 @@
 </code></pre>
 <ul>
 <li>Runs in one DO; a Cron Trigger (1 min) exists only to <em>re-arm</em> the alarm if it ever dies.</li>
-<li>Snapshot schema is versioned; the Worker refuses snapshots older than 60 s and falls back to &quot;all nodes healthy, round-robin&quot; plus a loud metric.</li>
+<li>Snapshot schema is versioned; the Worker refuses snapshots older than 60 s. Read classes (SWR / IMMUTABLE / IMMUTABLE-CONDITIONAL / PASSTHROUGH) then return HTTP 503 with JSON-RPC error <code>-32000 &quot;no healthy nodes&quot;</code> until a fresh snapshot exists — there is no round-robin read fallback. Round-robin over the configured node list (<code>fallbackNodes()</code>) applies only to PASSTHROUGH-STREAM and BROADCAST, and BROADCAST round-robin also excludes the pruned node (<code>broadcast.ts:59</code> ranks with <code>allowPruned=false</code>). No metric is emitted for this state: <code>metrics.ts</code> writes only when the optional <code>ANALYTICS</code> binding is configured, and <code>wrangler.toml</code> does not configure it. (See Ops doc §7 and §9.)</li>
 </ul>
-<h3 id="36-logging-policy-replaces-zero-log">3.6 Logging policy (replaces &quot;zero-log&quot;)</h3>
+<h3 id="36-logging-policy-replaces-the-earlier-logging-free-claim">3.6 Logging policy (replaces the earlier logging-free claim)</h3>
 <div class="table-wrap"><table class="doc-table">
 <thead>
 <tr>
@@ -750,7 +751,7 @@
 <td>—</td>
 </tr>
 </tbody></table></div>
-<p>Marketing phrase to use: <strong>&quot;No application-level request logging, no accounts, no KYC.&quot;</strong> Not &quot;zero-log&quot;, not &quot;zero-knowledge&quot;.</p>
+<p>Marketing phrase to use: <strong>&quot;No application-level request logging, no accounts, no KYC.&quot;</strong> Do not describe the service as &quot;logging-free&quot; or &quot;zero-knowledge&quot;.</p>
 <hr>
 <h2 id="4-node-infrastructure">4. Node infrastructure</h2>
 <div class="table-wrap"><table class="doc-table">

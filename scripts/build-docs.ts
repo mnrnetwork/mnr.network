@@ -39,6 +39,9 @@ interface PlanFilter {
   dropLineIf?: RegExp[];
   /** Phrase rewrites so the text reads for the public, not for the team. */
   replace?: [RegExp, string][];
+  /** Rewrites applied to the vendored copy itself when it is refreshed from
+   *  the code repo, so a rebuild cannot reintroduce retired public copy. */
+  vendorReplace?: [RegExp, string][];
 }
 
 const DOCS: DocMeta[] = [
@@ -278,6 +281,12 @@ const DOCS: DocMeta[] = [
       lead:
         "The engineering notes behind Stage 1, the owned mesh with an SLA. Rendered from the [plan in the code repository](https://github.com/mnrnetwork/mnr/blob/main/docs/stage1-gateway-development-plan.md) with milestones, cost model and internal decisions left out. See the [roadmap](/docs/roadmap/) for where this sits.",
       dropLineIf: [/Ripley|KYC\.RIP|dogfood/i],
+      vendorReplace: [
+        // Retired logging claim: name what it replaced without repeating the phrase.
+        [/\| "Zero-log" replaced by a defined logging policy \|/g, '| Defined logging policy replacing the earlier logging-free claim |'],
+        [/### 3\.6 Logging policy \(replaces "zero-log"\)/g, "### 3.6 Logging policy (replaces the earlier logging-free claim)"],
+        [/\*\*"No application-level request logging, no accounts, no KYC\."\*\* Not "zero-log", not "zero-knowledge"\./g, '**"No application-level request logging, no accounts, no KYC."** Do not describe the service as "logging-free" or "zero-knowledge".'],
+      ],
     },
   },
   {
@@ -1386,13 +1395,32 @@ function generateSearchIndex(): string {
   return JSON.stringify(items, null, 2);
 }
 
-/** Last commit date (YYYY-MM-DD) of the given files, or null when git has no
- *  history for them (e.g. a shallow CI clone). <lastmod> must be a real
- *  content date: stamping every URL with the build day taught crawlers to
- *  ignore it, so an unknown date is omitted instead. */
+/** Last content date (YYYY-MM-DD) of the given files, or null when nothing
+ *  is known about them. <lastmod> must be a real content date: stamping
+ *  every URL with the build day taught crawlers to ignore it, so an unknown
+ *  date is omitted instead.
+ *
+ *  Source of truth order: for files git considers committed and unmodified,
+ *  the last commit date (`git log`) — stable across clean checkouts. When
+ *  git sees any of the files as modified or untracked, fall back to the
+ *  newest filesystem mtime date of those files so a single build produces a
+ *  sitemap that matches what the session commits. */
 function gitDate(...files: string[]): string | null {
   const existing = files.filter((f) => f && fs.existsSync(f));
   if (!existing.length) return null;
+  const isoDate = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  let uncommitted = false;
+  try {
+    const st = execFileSync("git", ["status", "--porcelain", "--", ...existing], { encoding: "utf-8" }).trim();
+    uncommitted = st.length > 0;
+  } catch {
+    uncommitted = false;
+  }
+  if (uncommitted) {
+    const dates = existing.map((f) => isoDate(fs.statSync(f).mtime)).sort();
+    return dates[dates.length - 1] ?? null;
+  }
   try {
     const out = execFileSync("git", ["log", "-1", "--format=%cs", "--", ...existing], { encoding: "utf-8" }).trim();
     return /^\d{4}-\d{2}-\d{2}$/.test(out) ? out : null;
@@ -1594,7 +1622,9 @@ function build() {
   for (const doc of DOCS) {
     if (!doc.plan || !doc.sourceFile) continue;
     if (fs.existsSync(doc.plan.upstream)) {
-      fs.copyFileSync(doc.plan.upstream, doc.sourceFile);
+      let upstream = fs.readFileSync(doc.plan.upstream, "utf-8");
+      for (const [re, to] of doc.plan.vendorReplace ?? []) upstream = upstream.replace(re, to);
+      fs.writeFileSync(doc.sourceFile, upstream);
       console.log(`✓ Refreshed ${doc.sourceFile} from ${doc.plan.upstream}`);
     }
     const raw = fs.readFileSync(doc.sourceFile, "utf-8");

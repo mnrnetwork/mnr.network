@@ -680,7 +680,7 @@
 <hr>
 <h2 id="frequently-asked-questions">Frequently Asked Questions</h2>
 <h3 id="does-using-mnr-over-tor-make-me-100-anonymous">Does using mnr over Tor make me 100% anonymous?</h3>
-<p><strong>No.</strong> Tor hides your IP address from mnr. However, the relay still receives your RPC queries (block ranges, decoy requests). While mnr recomputes hashes, verifies quorum, and enforces a zero-logging architecture, true cryptographic isolation is only possible by running your own local <code>monerod</code>.</p>
+<p><strong>No.</strong> Tor hides your IP address from mnr. However, the relay still receives your RPC queries (block ranges, decoy requests). mnr recomputes hashes, verifies quorum, and keeps no application-level request logging — no accounts, no KYC. True cryptographic isolation is only possible by running your own local <code>monerod</code>.</p>
 <h3 id="do-i-need-to-buy-a-separate-token-for-tor">Do I need to buy a separate token for Tor?</h3>
 <p><strong>No.</strong> The exact same Free or Pro bearer token works across clearnet (<code>rpc.mnr.network:443</code>), Tor (<code>.onion:80</code>), and I2P (<code>.b32.i2p</code>).</p>
 <h3 id="why-does-mnr-use-http-instead-of-https-over-tor">Why does mnr use HTTP instead of HTTPS over Tor?</h3>

@@ -175,7 +175,7 @@ If you are restoring an older wallet with years of history:
 ## Frequently Asked Questions
 
 ### Does using mnr over Tor make me 100% anonymous?
-**No.** Tor hides your IP address from mnr. However, the relay still receives your RPC queries (block ranges, decoy requests). While mnr recomputes hashes, verifies quorum, and enforces a zero-logging architecture, true cryptographic isolation is only possible by running your own local `monerod`.
+**No.** Tor hides your IP address from mnr. However, the relay still receives your RPC queries (block ranges, decoy requests). mnr recomputes hashes, verifies quorum, and keeps no application-level request logging — no accounts, no KYC. True cryptographic isolation is only possible by running your own local `monerod`.
 
 ### Do I need to buy a separate token for Tor?
 **No.** The exact same Free or Pro bearer token works across clearnet (`rpc.mnr.network:443`), Tor (`.onion:80`), and I2P (`.b32.i2p`).
